@@ -104,3 +104,13 @@ test('candidates go to the server without keys', function () {
     Http::assertSent(fn (Request $request): bool => str_contains($request->url(), 'process-raw')
         && collect($request['candidates'])->every(fn (array $candidate): bool => ! array_key_exists('key', $candidate)));
 });
+
+test('a file that is not valid UTF-8 does not break the batch', function () {
+    File::put($this->views.'/legacy.blade.php', "<p>Caf\xE9 opening hours</p>");
+
+    Http::fake(['*/api/scanner/process-raw' => fn (Request $request) => Http::response(serverAnswer($request, access: false))]);
+
+    $this->artisan('translator:scan')->assertExitCode(0);
+
+    Http::assertSent(fn (Request $request): bool => str_contains($request->url(), 'process-raw'));
+});

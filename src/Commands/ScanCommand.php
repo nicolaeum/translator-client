@@ -241,13 +241,15 @@ class ScanCommand extends Command
      */
     private function rawCandidates(array $candidates): array
     {
+        // A file that is not valid UTF-8 would make the whole batch fail to
+        // encode as JSON; invalid bytes are replaced instead.
         return array_map(fn (ScanCandidate $candidate): array => [
-            'text' => $candidate->text,
+            'text' => mb_scrub($candidate->text, 'UTF-8'),
             'file' => $candidate->file,
             'line' => $candidate->line,
             'element_type' => $candidate->elementType,
             'file_type' => $candidate->fileType,
-            'context' => $candidate->context,
+            'context' => mb_scrub($candidate->context, 'UTF-8'),
             'metadata' => $candidate->metadata,
         ], $candidates);
     }

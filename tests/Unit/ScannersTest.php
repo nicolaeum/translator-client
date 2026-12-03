@@ -124,3 +124,14 @@ test('php: a one-word sentence is still sent', function () {
 
     expect(textsFound($result))->toBe(['Cancelled.', 'Done!']);
 });
+
+test('blade: the context never cuts a character in half', function () {
+    // Accented characters around the text, so a 100-byte window falls in
+    // the middle of one whatever the offset.
+    $padding = str_repeat('á', 120);
+    $result = (new BladeScanner)->scanFile('resources/views/edit.blade.php', "<p>{$padding}</p>\n<input placeholder=\"Your full name\">\n<p>{$padding}</p>");
+
+    foreach ($result['candidates'] as $candidate) {
+        expect(mb_check_encoding($candidate->context, 'UTF-8'))->toBeTrue();
+    }
+});

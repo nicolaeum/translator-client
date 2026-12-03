@@ -391,7 +391,9 @@ class BladeScanner implements FileScanner
         $start = max(0, $offset - $length);
         $end = min(strlen($content), $offset + $length);
 
-        return substr($content, $start, $end - $start);
+        // Offsets are in bytes; cut on character boundaries so the context
+        // stays valid UTF-8 (the scan is sent as JSON).
+        return mb_strcut($content, $start, $end - $start, 'UTF-8');
     }
 
     /**
