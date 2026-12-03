@@ -2,12 +2,27 @@
 
 namespace Headwires\TranslatorClient\Services;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
-use Illuminate\Http\Client\RequestException;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 
+/**
+ * Talks to the LangSyncer scanner API.
+ *
+ * The package finds the strings; the server decides which ones are worth
+ * translating, their keys, placeholders and confidence, and whether the
+ * account's plan includes the scanner at all. Large scans travel in batches
+ * below the server's per-request limit.
+ */
 class ScannerApiClient
 {
+    public const VERSION = '2.0.0';
+
+    /** Attempts per request when the server is rate limiting or failing. */
+    private const ATTEMPTS = 3;
+
     private string $baseUrl;
 
     private string $apiKey;
@@ -20,8 +35,8 @@ class ScannerApiClient
     {
         $this->baseUrl = rtrim($baseUrl ?? config('translator-internal.api_url', ''), '/');
         $this->apiKey = $apiKey ?? '';
-        $this->timeout = config('translator-internal.scanner.api_timeout', 300);
-        $this->chunkSize = config('translator-internal.scanner.chunk_size', 100);
+        $this->timeout = (int) config('translator-internal.scanner.api_timeout', 300);
+        $this->chunkSize = max(1, (int) config('translator-internal.scanner.chunk_size', 250));
 
         if (empty($this->apiKey)) {
             throw new \RuntimeException(
@@ -31,413 +46,150 @@ class ScannerApiClient
     }
 
     /**
-     * Get configured HTTP client.
-     */
-    private function client(): PendingRequest
-    {
-        $client = Http::baseUrl($this->baseUrl)
-            ->withHeaders([
-                'X-API-Key' => $this->apiKey,
-                'Accept' => 'application/json',
-                'Content-Type' => 'application/json',
-            ])
-            ->timeout($this->timeout);
-
-        // Disable SSL verification for local development domains
-        if ($this->isLocalDevelopment()) {
-            $client = $client->withoutVerifying();
-        }
-
-        return $client;
-    }
-
-    /**
-     * Check if we're connecting to a local development server.
-     */
-    private function isLocalDevelopment(): bool
-    {
-        $localDomains = ['.test', '.local', '.localhost', 'localhost'];
-
-        foreach ($localDomains as $domain) {
-            if (str_contains($this->baseUrl, $domain)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Send candidates to API for analysis.
+     * Have the server filter the raw candidates and give each one its key,
+     * value with placeholders and confidence.
      *
-     * @param  array  $candidates  Array of candidate data
-     * @return array Analysis results
+     * Without the scanner in the plan the server answers a short preview; only
+     * the first batch is sent then, since the rest would be cut anyway.
      *
-     * @throws RequestException
-     */
-    public function analyze(string $projectId, array $candidates): array
-    {
-        // Chunk large requests
-        if (count($candidates) > $this->chunkSize) {
-            return $this->analyzeInChunks($projectId, $candidates);
-        }
-
-        $response = $this->client()
-            ->post('/api/scanner/analyze', [
-                'project_id' => $projectId,
-                'candidates' => $candidates,
-            ]);
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json();
-    }
-
-    /**
-     * Analyze candidates in chunks for large requests.
-     */
-    private function analyzeInChunks(string $projectId, array $candidates): array
-    {
-        $chunks = array_chunk($candidates, $this->chunkSize);
-        $allSuggestions = [];
-        $stats = [
-            'total_analyzed' => 0,
-            'high_confidence' => 0,
-            'medium_confidence' => 0,
-            'low_confidence' => 0,
-        ];
-
-        foreach ($chunks as $index => $chunk) {
-            $response = $this->client()
-                ->post('/api/scanner/analyze', [
-                    'project_id' => $projectId,
-                    'candidates' => $chunk,
-                    'chunk_index' => $index,
-                    'total_chunks' => count($chunks),
-                ]);
-
-            if (! $response->successful()) {
-                $this->handleError($response);
-            }
-
-            $data = $response->json();
-
-            if (isset($data['suggestions'])) {
-                $allSuggestions = array_merge($allSuggestions, $data['suggestions']);
-            }
-
-            if (isset($data['stats'])) {
-                $stats['total_analyzed'] += $data['stats']['total_analyzed'] ?? 0;
-                $stats['high_confidence'] += $data['stats']['high_confidence'] ?? 0;
-                $stats['medium_confidence'] += $data['stats']['medium_confidence'] ?? 0;
-                $stats['low_confidence'] += $data['stats']['low_confidence'] ?? 0;
-            }
-        }
-
-        return [
-            'suggestions' => $allSuggestions,
-            'stats' => $stats,
-        ];
-    }
-
-    /**
-     * Send analyzed candidates to create translations.
-     *
-     * @param  array  $translations  Array of translation data with keys and values
-     * @return array Creation results
-     *
-     * @throws RequestException
-     */
-    public function createTranslations(string $projectId, array $translations): array
-    {
-        // Chunk large requests
-        if (count($translations) > $this->chunkSize) {
-            return $this->createTranslationsInChunks($projectId, $translations);
-        }
-
-        $response = $this->client()
-            ->post("/api/projects/{$projectId}/bulk-scanner-translations", [
-                'translations' => $translations,
-                'metadata' => [
-                    'source' => 'blade_scanner',
-                    'timestamp' => now()->toIso8601String(),
-                    'client_version' => $this->getClientVersion(),
-                ],
-            ]);
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json();
-    }
-
-    /**
-     * Create translations in chunks.
-     */
-    private function createTranslationsInChunks(string $projectId, array $translations): array
-    {
-        $chunks = array_chunk($translations, $this->chunkSize);
-        $totalCreated = 0;
-        $totalSkipped = 0;
-        $errors = [];
-
-        foreach ($chunks as $chunk) {
-            $response = $this->client()
-                ->post("/api/projects/{$projectId}/bulk-scanner-translations", [
-                    'translations' => $chunk,
-                    'metadata' => [
-                        'source' => 'blade_scanner',
-                        'timestamp' => now()->toIso8601String(),
-                        'client_version' => $this->getClientVersion(),
-                    ],
-                ]);
-
-            if (! $response->successful()) {
-                $errors[] = $response->json('message', 'Unknown error');
-
-                continue;
-            }
-
-            $data = $response->json();
-            $totalCreated += $data['created'] ?? 0;
-            $totalSkipped += $data['skipped'] ?? 0;
-        }
-
-        return [
-            'success' => empty($errors),
-            'created' => $totalCreated,
-            'skipped' => $totalSkipped,
-            'errors' => $errors,
-        ];
-    }
-
-    /**
-     * Send raw candidates to server for processing.
-     * Server applies intelligent key generation and filtering.
-     *
-     * @param  array  $candidates  Raw candidates without keys
-     * @return array Processed candidates with server-generated keys
+     * @param  array<int, array<string, mixed>>  $candidates
+     * @return array{has_scanner_access: bool, preview_limit: ?int, processed: array, skipped: array, stats: array<string, int>}
      */
     public function processRaw(array $candidates): array
     {
-        if (count($candidates) > $this->chunkSize) {
-            return $this->processRawInChunks($candidates);
-        }
+        $result = [
+            'has_scanner_access' => true,
+            'preview_limit' => null,
+            'processed' => [],
+            'skipped' => [],
+            'stats' => [],
+        ];
 
-        $response = $this->client()
-            ->post('/api/scanner/process-raw', [
+        foreach (array_chunk($candidates, $this->chunkSize) as $chunk) {
+            $data = $this->post('/api/scanner/process-raw', [
                 'project_id' => $this->apiKey,
-                'candidates' => $candidates,
+                'candidates' => $chunk,
             ]);
 
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
+            $result['processed'] = array_merge($result['processed'], $data['processed'] ?? []);
+            $result['skipped'] = array_merge($result['skipped'], $data['skipped'] ?? []);
 
-        return $response->json();
-    }
-
-    /**
-     * Process raw candidates in chunks for large requests.
-     */
-    private function processRawInChunks(array $candidates): array
-    {
-        $chunks = array_chunk($candidates, $this->chunkSize);
-        $allProcessed = [];
-        $allSkipped = [];
-        $stats = [
-            'total' => 0,
-            'processed' => 0,
-            'skipped' => 0,
-            'high_confidence' => 0,
-            'medium_confidence' => 0,
-            'low_confidence' => 0,
-        ];
-
-        foreach ($chunks as $chunk) {
-            $response = $this->client()
-                ->post('/api/scanner/process-raw', [
-                    'project_id' => $this->apiKey,
-                    'candidates' => $chunk,
-                ]);
-
-            if (! $response->successful()) {
-                $this->handleError($response);
+            foreach ($data['stats'] ?? [] as $stat => $count) {
+                $result['stats'][$stat] = ($result['stats'][$stat] ?? 0) + (int) $count;
             }
 
-            $data = $response->json();
+            if (! ($data['has_scanner_access'] ?? false)) {
+                $result['has_scanner_access'] = false;
+                $result['preview_limit'] = $data['preview_limit'] ?? null;
 
-            $allProcessed = array_merge($allProcessed, $data['processed'] ?? []);
-            $allSkipped = array_merge($allSkipped, $data['skipped'] ?? []);
-
-            if (isset($data['stats'])) {
-                $stats['total'] += $data['stats']['total'] ?? 0;
-                $stats['processed'] += $data['stats']['processed'] ?? 0;
-                $stats['skipped'] += $data['stats']['skipped'] ?? 0;
-                $stats['high_confidence'] += $data['stats']['high_confidence'] ?? 0;
-                $stats['medium_confidence'] += $data['stats']['medium_confidence'] ?? 0;
-                $stats['low_confidence'] += $data['stats']['low_confidence'] ?? 0;
+                break;
             }
         }
 
-        return [
-            'processed' => $allProcessed,
-            'skipped' => $allSkipped,
-            'stats' => $stats,
-        ];
+        return $result;
     }
 
     /**
-     * Analyze and store translations in one operation.
+     * Store candidates that already have their keys, for review.
      *
-     * @param  array  $candidates  Array of candidate data with pre-generated keys
-     * @return array Results with processed count and created/skipped info
-     *
-     * @throws RequestException
+     * @param  array<int, array<string, mixed>>  $candidates
+     * @return array{processed: int, created: int, skipped: int}
      */
     public function analyzeAndStore(array $candidates): array
     {
-        $response = $this->client()
-            ->post('/api/scanner/analyze-and-store', [
+        $totals = ['processed' => 0, 'created' => 0, 'skipped' => 0];
+
+        foreach (array_chunk($candidates, $this->chunkSize) as $chunk) {
+            $data = $this->post('/api/scanner/analyze-and-store', [
                 'project_id' => $this->apiKey,
-                'candidates' => $candidates,
-                'metadata' => [
-                    'source' => 'blade_scanner',
-                    'timestamp' => now()->toIso8601String(),
-                    'client_version' => $this->getClientVersion(),
-                ],
+                'candidates' => $chunk,
+                'metadata' => $this->metadata(),
             ]);
 
-        if (! $response->successful()) {
-            $this->handleError($response);
+            foreach ($totals as $field => $count) {
+                $totals[$field] = $count + (int) ($data[$field] ?? 0);
+            }
         }
 
-        return $response->json();
+        return $totals;
+    }
+
+    /**
+     * Have the server rename the candidates' keys with AI, and store them.
+     *
+     * @param  array<int, array<string, mixed>>  $candidates
+     * @return array{processed: int, created: int, skipped: int, ai_enhanced: int, quota_used: int, quota_remaining: ?int}
+     */
+    public function analyzeWithAI(array $candidates): array
+    {
+        $totals = ['processed' => 0, 'created' => 0, 'skipped' => 0, 'ai_enhanced' => 0, 'quota_used' => 0, 'quota_remaining' => null];
+
+        foreach (array_chunk($candidates, $this->chunkSize) as $chunk) {
+            $data = $this->post('/api/scanner/analyze-ai', [
+                'project_id' => $this->apiKey,
+                'candidates' => $chunk,
+                'metadata' => $this->metadata(),
+            ]);
+
+            foreach (['processed', 'created', 'skipped', 'ai_enhanced', 'quota_used'] as $field) {
+                $totals[$field] += (int) ($data[$field] ?? 0);
+            }
+
+            $totals['quota_remaining'] = $data['quota_remaining'] ?? $totals['quota_remaining'];
+        }
+
+        return $totals;
     }
 
     /**
      * Estimate AI quota consumption before analysis.
      *
-     * @param  int  $candidateCount  Number of candidates to analyze
-     * @return array Quota estimation info
-     *
-     * @throws RequestException
+     * @return array<string, mixed>
      */
     public function estimateQuota(int $candidateCount): array
     {
-        $response = $this->client()
-            ->post('/api/scanner/estimate-quota', [
-                'project_id' => $this->apiKey,
-                'candidate_count' => $candidateCount,
-            ]);
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json();
+        return $this->post('/api/scanner/estimate-quota', [
+            'project_id' => $this->apiKey,
+            'candidate_count' => $candidateCount,
+        ]);
     }
 
     /**
-     * Analyze candidates using AI for enhanced key generation.
+     * Approved changes waiting to be written into the source files.
      *
-     * @param  array  $candidates  Array of candidate data
-     * @return array AI-enhanced analysis results
-     *
-     * @throws RequestException
+     * @return array<string, mixed>
      */
-    public function analyzeWithAI(array $candidates): array
+    public function getPendingApply(): array
     {
-        $response = $this->client()
-            ->post('/api/scanner/analyze-ai', [
-                'project_id' => $this->apiKey,
-                'candidates' => $candidates,
-                'metadata' => [
-                    'source' => 'blade_scanner',
-                    'timestamp' => now()->toIso8601String(),
-                    'client_version' => $this->getClientVersion(),
-                ],
-            ]);
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json();
+        return $this->decode($this->send(fn (): Response => $this->client()->get('/api/scanner/pending-apply', [
+            'project_id' => $this->apiKey,
+        ])));
     }
 
     /**
-     * Get project information.
+     * Tell the server which changes were written into the source files.
      *
-     * @return array Project data
-     *
-     * @throws RequestException
+     * @param  array<int, string>  $reviewIds
+     * @return array<string, mixed>
      */
-    public function getProject(string $projectId): array
+    public function markApplied(array $reviewIds): array
     {
-        $response = $this->client()
-            ->get("/api/projects/{$projectId}");
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json();
-    }
-
-    /**
-     * Check if a translation key already exists.
-     *
-     * @return bool True if key exists
-     *
-     * @throws RequestException
-     */
-    public function keyExists(string $projectId, string $key): bool
-    {
-        $response = $this->client()
-            ->get("/api/projects/{$projectId}/translations/check", [
-                'key' => $key,
-            ]);
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json('exists', false);
-    }
-
-    /**
-     * Get existing translation keys for a project.
-     *
-     * @return array List of existing keys
-     *
-     * @throws RequestException
-     */
-    public function getExistingKeys(string $projectId): array
-    {
-        $response = $this->client()
-            ->get("/api/projects/{$projectId}/translations/keys");
-
-        if (! $response->successful()) {
-            $this->handleError($response);
-        }
-
-        return $response->json('keys', []);
+        return $this->post('/api/scanner/mark-applied', [
+            'project_id' => $this->apiKey,
+            'review_ids' => $reviewIds,
+            'applied_by' => gethostname() ?: 'unknown',
+        ]);
     }
 
     /**
      * Test API connection.
      *
-     * @return array Connection status
+     * @return array{success: bool, status: int, message: string}
      */
     public function testConnection(): array
     {
         try {
-            $response = $this->client()
-                ->get('/api/scanner/ping');
+            $response = $this->client()->get('/api/scanner/ping');
 
             return [
                 'success' => $response->successful(),
@@ -454,18 +206,118 @@ class ScannerApiClient
     }
 
     /**
-     * Handle API error response.
-     *
-     * @throws \RuntimeException
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
      */
-    private function handleError($response): void
+    private function post(string $path, array $payload): array
+    {
+        return $this->decode($this->send(fn (): Response => $this->client()->post($path, $payload)));
+    }
+
+    /**
+     * Send a request, trying again while the server is rate limiting or
+     * failing: waits for Retry-After when the server gives one, a growing
+     * pause otherwise.
+     *
+     * @param  callable(): Response  $request
+     */
+    private function send(callable $request): Response
+    {
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                $response = $request();
+            } catch (ConnectionException $exception) {
+                if ($attempt >= self::ATTEMPTS) {
+                    throw new \RuntimeException('Could not reach LangSyncer: '.$exception->getMessage(), previous: $exception);
+                }
+
+                Sleep::for($attempt * 2)->seconds();
+
+                continue;
+            }
+
+            $retryable = $response->status() === 429 || $response->serverError();
+
+            if (! $retryable || $attempt >= self::ATTEMPTS) {
+                return $response;
+            }
+
+            $retryAfter = (int) $response->header('Retry-After');
+
+            Sleep::for($retryAfter > 0 ? $retryAfter : $attempt * 2)->seconds();
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decode(Response $response): array
+    {
+        if (! $response->successful()) {
+            $this->handleError($response);
+        }
+
+        return $response->json() ?? [];
+    }
+
+    private function client(): PendingRequest
+    {
+        $client = Http::baseUrl($this->baseUrl)
+            ->withHeaders([
+                'X-API-Key' => $this->apiKey,
+                'Accept' => 'application/json',
+                'Content-Type' => 'application/json',
+            ])
+            ->timeout($this->timeout);
+
+        // Local development servers use self-signed certificates.
+        if ($this->isLocalDevelopment()) {
+            $client = $client->withoutVerifying();
+        }
+
+        return $client;
+    }
+
+    private function isLocalDevelopment(): bool
+    {
+        $host = (string) parse_url($this->baseUrl, PHP_URL_HOST);
+
+        return $host === 'localhost'
+            || str_ends_with($host, '.test')
+            || str_ends_with($host, '.local')
+            || str_ends_with($host, '.localhost');
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function metadata(): array
+    {
+        return [
+            'source' => 'blade_scanner',
+            'timestamp' => now()->toIso8601String(),
+            'client_version' => self::VERSION,
+        ];
+    }
+
+    /**
+     * @throws ScannerPlanException when the account's plan does not include the scanner
+     * @throws \RuntimeException for any other error
+     */
+    private function handleError(Response $response): never
     {
         $status = $response->status();
-        $body = $response->json();
+        $body = $response->json() ?? [];
 
-        // For validation errors, show detailed error messages
+        if ($status === 403 && ($body['error'] ?? null) === 'scanner_not_in_plan') {
+            throw new ScannerPlanException(
+                'The Code Scanner is not included in your plan. Upgrade it in your LangSyncer subscription settings.'
+            );
+        }
+
         if (in_array($status, [400, 422]) && isset($body['errors'])) {
             $errors = collect($body['errors'])->flatten()->implode(', ');
+
             throw new \RuntimeException("Validation error: {$errors}");
         }
 
@@ -481,66 +333,5 @@ class ScannerApiClient
         };
 
         throw new \RuntimeException($message);
-    }
-
-    /**
-     * Get pending translations ready to apply.
-     *
-     * @return array Approved translations ready to apply to source files
-     *
-     * @throws RequestException
-     */
-    public function getPendingApply(): array
-    {
-        $response = $this->client()
-            ->get('/api/scanner/pending-apply', [
-                'project_id' => $this->apiKey,
-            ]);
-
-        if (! $response->successful()) {
-            throw new \Exception('API Error: '.$response->body());
-        }
-
-        return $response->json();
-    }
-
-    /**
-     * Mark translations as applied to source files.
-     *
-     * @param  array  $reviewIds  Array of review IDs that were applied
-     * @return array Status of the mark operation
-     *
-     * @throws RequestException
-     */
-    public function markApplied(array $reviewIds): array
-    {
-        $response = $this->client()
-            ->post('/api/scanner/mark-applied', [
-                'project_id' => $this->apiKey,
-                'review_ids' => $reviewIds,
-                'applied_by' => gethostname(),
-            ]);
-
-        if (! $response->successful()) {
-            throw new \Exception('API Error: '.$response->body());
-        }
-
-        return $response->json();
-    }
-
-    /**
-     * Set the API key for this client.
-     */
-    public function setApiKey(string $apiKey): void
-    {
-        $this->apiKey = $apiKey;
-    }
-
-    /**
-     * Get the client package version.
-     */
-    private function getClientVersion(): string
-    {
-        return '1.0.0';
     }
 }

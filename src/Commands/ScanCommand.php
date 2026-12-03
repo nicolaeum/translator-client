@@ -85,82 +85,36 @@ class ScanCommand extends Command
             return self::SUCCESS;
         }
 
-        // Wrap candidates with basic info (keys will be generated server-side)
-        $analyzed = $this->analyzeResults($result->candidates);
+        $this->apiClient = new ScannerApiClient(
+            config('translator-internal.api_url'),
+            $this->activeProject['api_key']
+        );
 
-        // Check scanner access early to limit display for free tier
-        // Always check if we have an API key - free users only see 3 candidates preview
-        $hasScannerAccess = true;
-        if ($this->activeProject && ! empty($this->activeProject['api_key'])) {
-            $hasScannerAccess = $this->checkScannerAccessEarly();
-        }
-
-        // If free tier without access, show limited preview and stop
-        if (! $hasScannerAccess) {
-            $this->displayResults($analyzed, false);
-            $this->displayUpgradeMessage(count($analyzed));
-
-            return self::SUCCESS;
-        }
-
-        // Send raw candidates to server for key generation and filtering
+        // The server filters the candidates and gives each one its key,
+        // placeholders and confidence. Without it there is nothing to show:
+        // the package only finds strings.
         try {
-            $this->apiClient = new ScannerApiClient(
-                config('translator-internal.api_url'),
-                $this->activeProject['api_key']
-            );
-
-            $rawCandidates = array_map(fn ($item) => [
-                'text' => $item['candidate']->text,
-                'file' => $item['candidate']->file,
-                'line' => $item['candidate']->line,
-                'element_type' => $item['candidate']->elementType,
-                'file_type' => $item['candidate']->fileType,
-                'context' => $item['candidate']->context,
-                'metadata' => $item['candidate']->metadata ?? [],
-            ], $analyzed);
-
-            $this->info('Sending candidates to server for key generation...');
-            $processedResponse = $this->apiClient->processRaw($rawCandidates);
-
-            $processedCandidates = $processedResponse['processed'] ?? [];
-            $skippedCandidates = $processedResponse['skipped'] ?? [];
-            $stats = $processedResponse['stats'] ?? [];
-
-            // Update analyzed items with server-generated keys and confidence
-            $analyzed = array_map(function ($serverCandidate) {
-                $confidence = $serverCandidate['confidence'] ?? 50;
-
-                return [
-                    'candidate' => (object) [
-                        'file' => $serverCandidate['file'] ?? '',
-                        'line' => $serverCandidate['line'] ?? 0,
-                        'text' => $serverCandidate['text'] ?? '',
-                        'elementType' => $serverCandidate['element_type'] ?? 'unknown',
-                        'fileType' => $serverCandidate['file_type'] ?? 'unknown',
-                        'context' => $serverCandidate['context'] ?? '',
-                        'metadata' => $serverCandidate['metadata'] ?? [],
-                    ],
-                    'key' => $serverCandidate['key'] ?? null,
-                    'value' => $serverCandidate['value'] ?? $serverCandidate['text'] ?? '',
-                    'confidence' => $confidence,
-                    'params' => $serverCandidate['params'] ?? [],
-                    'risk' => match (true) {
-                        $confidence >= 80 => 'safe',
-                        $confidence >= 50 => 'warning',
-                        default => 'danger',
-                    },
-                ];
-            }, $processedCandidates);
-
+            $this->info('Sending candidates to LangSyncer...');
+            $response = $this->apiClient->processRaw($this->rawCandidates($result->candidates));
         } catch (\Exception $e) {
-            $this->error('API Error during server processing: '.$e->getMessage());
+            $this->error('LangSyncer could not process the scan: '.$e->getMessage());
 
             if ($this->option('verbose')) {
                 $this->line($e->getTraceAsString());
             }
 
             return self::FAILURE;
+        }
+
+        $analyzed = array_map(fn (array $item): array => $this->fromServer($item), $response['processed']);
+        $stats = $response['stats'];
+
+        // Free plan: the server answered a short preview and nothing else.
+        if (! $response['has_scanner_access']) {
+            $this->displayLimitedPreview($analyzed, count($result->candidates));
+            $this->displayUpgradeMessage(count($result->candidates));
+
+            return self::SUCCESS;
         }
 
         // Filter by minimum confidence (now using server-generated confidence)
@@ -175,15 +129,13 @@ class ScanCommand extends Command
         // Sort by confidence descending
         usort($analyzed, fn ($a, $b) => $b['confidence'] <=> $a['confidence']);
 
-        // Display results with server-generated keys
-        $this->displayResults($analyzed, $hasScannerAccess);
+        $this->displayResults($analyzed);
 
-        // Display server processing stats
         $this->newLine();
-        $this->info('Server processing stats:');
-        $this->line(sprintf('  Total: %d', $stats['total'] ?? count($rawCandidates)));
-        $this->line(sprintf('  <fg=green>Processed:</> %d', $stats['processed'] ?? count($processedCandidates)));
-        $this->line(sprintf('  <fg=yellow>Skipped (filtered):</> %d', $stats['skipped'] ?? count($skippedCandidates)));
+        $this->info('LangSyncer processing:');
+        $this->line(sprintf('  Total: %d', $stats['total'] ?? count($result->candidates)));
+        $this->line(sprintf('  <fg=green>Processed:</> %d', $stats['processed'] ?? count($analyzed)));
+        $this->line(sprintf('  <fg=yellow>Skipped (not translatable):</> %d', $stats['skipped'] ?? count($response['skipped'])));
 
         // Output to file if requested
         if ($outputPath = $this->option('output')) {
@@ -282,53 +234,61 @@ class ScanCommand extends Command
     }
 
     /**
-     * Analyze candidates and wrap with basic info.
-     * Keys will be generated server-side via processRaw.
+     * What the server needs from each candidate to judge it.
+     *
+     * @param  array<int, ScanCandidate>  $candidates
+     * @return array<int, array<string, mixed>>
      */
-    private function analyzeResults(array $candidates): array
+    private function rawCandidates(array $candidates): array
     {
-        // Just wrap candidates with basic info - keys will be generated server-side
-        return array_map(fn ($candidate) => [
-            'candidate' => $candidate,
-            'key' => null,
-            'value' => $candidate->text,
-            'confidence' => 50,
-            'params' => [],
-            'risk' => 'unknown',
+        return array_map(fn (ScanCandidate $candidate): array => [
+            'text' => $candidate->text,
+            'file' => $candidate->file,
+            'line' => $candidate->line,
+            'element_type' => $candidate->elementType,
+            'file_type' => $candidate->fileType,
+            'context' => $candidate->context,
+            'metadata' => $candidate->metadata,
         ], $candidates);
     }
 
     /**
-     * Assess risk level for a candidate.
+     * A candidate as the server returned it, in the shape the output uses.
+     *
+     * @param  array<string, mixed>  $item
+     * @return array<string, mixed>
      */
-    private function assessRisk(ScanCandidate $candidate, int $confidence): string
+    private function fromServer(array $item): array
     {
-        if ($confidence >= 80) {
-            return 'safe';
-        }
+        $confidence = (int) ($item['confidence'] ?? 0);
 
-        if ($confidence >= 50) {
-            return 'warning';
-        }
-
-        return 'danger';
+        return [
+            'candidate' => (object) [
+                'file' => $item['file'] ?? '',
+                'line' => (int) ($item['line'] ?? 0),
+                'text' => $item['text'] ?? '',
+                'elementType' => $item['element_type'] ?? 'unknown',
+                'fileType' => $item['file_type'] ?? 'unknown',
+                'context' => $item['context'] ?? '',
+            ],
+            'key' => $item['key'] ?? null,
+            'value' => $item['value'] ?? $item['text'] ?? '',
+            'confidence' => $confidence,
+            'params' => $item['params'] ?? [],
+            'risk' => match (true) {
+                $confidence >= 80 => 'safe',
+                $confidence >= 50 => 'warning',
+                default => 'danger',
+            },
+        ];
     }
 
     /**
      * Display results based on format option.
      */
-    private function displayResults(array $analyzed, bool $hasScannerAccess = true): void
+    private function displayResults(array $analyzed): void
     {
-        $format = $this->option('format');
-
-        // For free tier, only show limited preview in table format
-        if (! $hasScannerAccess && $format === 'table') {
-            $this->displayLimitedPreview($analyzed);
-
-            return;
-        }
-
-        match ($format) {
+        match ($this->option('format')) {
             'json' => $this->displayJson($analyzed),
             'csv' => $this->displayCsv($analyzed),
             default => $this->displayTable($analyzed),
@@ -835,33 +795,10 @@ class ScanCommand extends Command
     }
 
     /**
-     * Check scanner access early without displaying anything.
-     * Used to determine if we should limit display for free tier.
-     *
-     * @return bool True if user has scanner access, false for free tier
+     * The preview the server answers on the free plan, with how many strings
+     * the scan found in total.
      */
-    private function checkScannerAccessEarly(): bool
-    {
-        try {
-            $apiClient = new ScannerApiClient(
-                config('translator-internal.api_url'),
-                $this->activeProject['api_key']
-            );
-
-            $estimate = $apiClient->estimateQuota(1);
-
-            return $estimate['has_scanner_access'] ?? true;
-        } catch (\Exception $e) {
-            // If we can't check, assume they have access
-            return true;
-        }
-    }
-
-    /**
-     * Display limited preview for free tier users.
-     * Shows only first 3 candidates as a teaser.
-     */
-    private function displayLimitedPreview(array $analyzed): void
+    private function displayLimitedPreview(array $analyzed, int $total): void
     {
         $this->newLine();
         $this->line('<fg=cyan>┌─────────────────────────────────────────┐</>');
@@ -869,13 +806,10 @@ class ScanCommand extends Command
         $this->line('<fg=cyan>└─────────────────────────────────────────┘</>');
         $this->newLine();
 
-        $total = count($analyzed);
-        $this->line("<fg=yellow>Found {$total} translatable strings. Here's a preview:</>");
+        $this->line("<fg=yellow>Found {$total} strings. Here's a preview:</>");
         $this->newLine();
 
-        // Show first 3 candidates
-        $preview = array_slice($analyzed, 0, 3);
-        foreach ($preview as $index => $item) {
+        foreach ($analyzed as $index => $item) {
             $candidate = $item['candidate'];
             $relativePath = $this->getRelativePath($candidate->file);
             $confidenceColor = match (true) {
@@ -891,9 +825,8 @@ class ScanCommand extends Command
             $this->newLine();
         }
 
-        if ($total > 3) {
-            $remaining = $total - 3;
-            $this->line(sprintf('  <fg=gray>... and %d more candidates</>', $remaining));
+        if ($total > count($analyzed)) {
+            $this->line(sprintf('  <fg=gray>... and %d more candidates</>', $total - count($analyzed)));
             $this->newLine();
         }
     }

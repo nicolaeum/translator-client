@@ -55,6 +55,6 @@ return [
     */
     'scanner' => [
         'api_timeout' => 300,
-        'chunk_size' => 100,
+        'chunk_size' => 250,
     ],
 ];
