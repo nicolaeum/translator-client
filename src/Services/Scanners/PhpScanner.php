@@ -58,105 +58,6 @@ class PhpScanner implements FileScanner
         'helperText',
     ];
 
-    /**
-     * Patterns to skip.
-     */
-    private const SKIP_PATTERNS = [
-        '/^[a-z_\.]+$/',  // Likely a translation key
-        '/^[A-Z][a-z]+([A-Z][a-z]+)*$/',  // PascalCase (likely class name)
-        '/^[a-z]+(_[a-z]+)*$/',  // snake_case (likely variable/key)
-        '/^[a-z]+(-[a-z]+)*$/',  // kebab-case (likely CSS class)
-        '/^\$/',  // Variable reference
-        '/^[0-9]+(\.[0-9]+)?$/',  // Numbers
-        '/^https?:\/\//',  // URLs
-        '/^[\\\\\w]+$/',  // Class names with namespace
-        '/^[a-z_]+\.[a-z_]+(\.[a-z_]+)*$/i',  // Dot notation (config, routes, translations)
-        '/^\s*$/',  // Empty
-        '/^<[^>]+>$/',  // HTML tags only
-        // Package view/layout names (base-tenant::layouts.app, flux::button)
-        '/^[a-z0-9_-]+::[a-z0-9_.-]+$/i',
-        // Dot notation with dashes (livewire.admin.settings.manage-setting)
-        '/^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/i',
-        // Date/time formats
-        '/^[YyMmDdHhIiSsAaGg][-\/:\s\.]+[YyMmDdHhIiSsAaGg]/',
-        '/^[dDjlNSwzWFmMntLoYyaABgGhHisuveIOPTZcrU\-\/:\s\.]+$/',
-    ];
-
-    /**
-     * Laravel validation rule keywords.
-     */
-    private const VALIDATION_KEYWORDS = [
-        'accepted', 'active_url', 'after', 'after_or_equal', 'alpha', 'alpha_dash',
-        'alpha_num', 'array', 'bail', 'before', 'before_or_equal', 'between',
-        'boolean', 'confirmed', 'current_password', 'date', 'date_equals', 'date_format',
-        'declined', 'different', 'digits', 'digits_between', 'dimensions', 'distinct',
-        'email', 'ends_with', 'enum', 'exclude', 'exclude_if', 'exclude_unless',
-        'exists', 'file', 'filled', 'gt', 'gte', 'image', 'in', 'in_array',
-        'integer', 'ip', 'ipv4', 'ipv6', 'json', 'lt', 'lte', 'mac_address',
-        'max', 'mimes', 'mimetypes', 'min', 'multiple_of', 'not_in', 'not_regex',
-        'nullable', 'numeric', 'password', 'present', 'prohibited', 'prohibited_if',
-        'prohibited_unless', 'prohibits', 'regex', 'required', 'required_if',
-        'required_unless', 'required_with', 'required_with_all', 'required_without',
-        'required_without_all', 'same', 'size', 'sometimes', 'starts_with', 'string',
-        'timezone', 'unique', 'url', 'uuid',
-    ];
-
-    /**
-     * Context patterns that indicate non-translatable strings.
-     */
-    private const NON_TRANSLATABLE_CONTEXTS = [
-        'use ',
-        'namespace ',
-        'extends ',
-        'implements ',
-        'class ',
-        '->where(',
-        '->orderBy(',
-        '->groupBy(',
-        '->select(',
-        '->join(',
-        '->table(',
-        '::class',
-        'Route::',
-        'config(',
-        'env(',
-        'Log::',
-        'Cache::',
-        'Storage::',
-        'Session::',
-        'Cookie::',
-        'DB::',
-        'Schema::',
-        // Views and layouts
-        '->layout(',
-        '->view(',
-        'view(',
-        '->component(',
-        '->extends(',
-        '->include(',
-        '->slot(',
-        // Routes
-        '->name(',
-        '->route(',
-        'route(',
-        '->middleware(',
-        '->prefix(',
-        '->domain(',
-        // Validation
-        '->rules(',
-        '->validate(',
-        'Validator::',
-        'Rule::',
-        // Other technical contexts
-        '->disk(',
-        '->queue(',
-        '->connection(',
-        '->driver(',
-        'dispatch(',
-        '->onQueue(',
-        '->onConnection(',
-    ];
-
     public function getExtensions(): array
     {
         return ['php'];
@@ -212,11 +113,6 @@ class PhpScanner implements FileScanner
                 continue;
             }
             if ($inHeredoc) {
-                continue;
-            }
-
-            // Skip non-translatable contexts
-            if ($this->isNonTranslatableContext($line)) {
                 continue;
             }
 
@@ -339,78 +235,19 @@ class PhpScanner implements FileScanner
     }
 
     /**
-     * Check if text should be skipped.
+     * Leave out only what is plainly not text: strings without letters, and
+     * single tokens with no spaces (identifiers, keys, class names, paths,
+     * validation rules), which make up most literals in PHP code. Which of
+     * the rest are worth translating is decided by LangSyncer when the scan
+     * is processed.
      */
     private function shouldSkip(string $text): bool
     {
-        foreach (self::SKIP_PATTERNS as $pattern) {
-            if (preg_match($pattern, $text)) {
-                return true;
-            }
-        }
-
-        // Check if it looks like a file path
-        if (preg_match('/^[\w\/\.\-]+\.(php|js|css|json|html|blade\.php)$/', $text)) {
+        if (! preg_match('/\p{L}/u', $text)) {
             return true;
         }
 
-        // Check if it's likely a database column/table name
-        if (preg_match('/^[a-z_]+$/', $text) && strlen($text) < 30) {
-            return true;
-        }
-
-        // Check if it's a Laravel validation rule
-        if ($this->isValidationRule($text)) {
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * Check if text looks like a Laravel validation rule.
-     */
-    private function isValidationRule(string $text): bool
-    {
-        // Contains pipe separator (common in validation rules)
-        if (str_contains($text, '|')) {
-            // Check if any segment is a validation keyword
-            $segments = explode('|', $text);
-            foreach ($segments as $segment) {
-                // Extract keyword before colon (e.g., "max:500" -> "max")
-                $keyword = explode(':', $segment)[0];
-                if (in_array(strtolower($keyword), self::VALIDATION_KEYWORDS)) {
-                    return true;
-                }
-            }
-        }
-
-        // Starts with validation keyword followed by : or end of string
-        $firstPart = explode(':', $text)[0];
-        $firstKeyword = explode('|', $firstPart)[0];
-        if (in_array(strtolower($firstKeyword), self::VALIDATION_KEYWORDS)) {
-            // Make sure it's not a sentence that happens to start with a keyword
-            // Validation rules don't have spaces in the keyword part
-            if (!str_contains($firstPart, ' ')) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Check if the line contains non-translatable context.
-     */
-    private function isNonTranslatableContext(string $line): bool
-    {
-        foreach (self::NON_TRANSLATABLE_CONTEXTS as $pattern) {
-            if (str_contains($line, $pattern)) {
-                return true;
-            }
-        }
-
-        return false;
+        return (bool) preg_match('/^[\w\\\\.:\/|#@$,-]+$/u', $text);
     }
 
     /**

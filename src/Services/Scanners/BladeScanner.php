@@ -19,76 +19,6 @@ class BladeScanner implements FileScanner
     ];
 
     /**
-     * Patterns to skip (CSS classes, data attributes, Alpine.js, etc).
-     */
-    private const SKIP_PATTERNS = [
-        '/^(class|id|name|type|method|action|href|src|rel|target)=/',
-        '/^(data-|x-|wire:|@click|@|:class|:id|:)/',
-        '/^\$/',
-        '/^[0-9]+(\.[0-9]+)?$/',
-        '/^https?:\/\//',
-        '/^mailto:/',
-        '/^tel:/',
-        '/^#[a-fA-F0-9]{3,8}$/',
-        '/^[a-z0-9_-]+$/',  // Likely CSS class or identifier
-        '/^[\s\S]*\{[\s\S]*\}[\s\S]*$/',  // JSON-like content
-        '/^\s*$/',  // Empty or whitespace only
-        // View/component paths
-        '/^[a-z0-9_-]+::[a-z0-9_.-]+$/i',  // Package views (base-tenant::layouts.app)
-        '/^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/i',  // Dot notation views (livewire.component)
-        // Icon names
-        '/^[a-z]+-[a-z-]+$/i',  // heroicon-o-user, flux-icon
-    ];
-
-    /**
-     * Context patterns that indicate non-translatable strings in Blade.
-     */
-    private const NON_TRANSLATABLE_CONTEXTS = [
-        // Blade view directives
-        '@extends(',
-        '@include(',
-        '@includeIf(',
-        '@includeWhen(',
-        '@includeFirst(',
-        '@component(',
-        '@livewire(',
-        '@livewireStyles',
-        '@livewireScripts',
-        // Section/stack names
-        '@section(',
-        '@yield(',
-        '@push(',
-        '@pushOnce(',
-        '@stack(',
-        '@slot(',
-        // Routes and URLs
-        'route(',
-        'url(',
-        'asset(',
-        'mix(',
-        'vite(',
-        'secure_url(',
-        // Config and env
-        'config(',
-        'env(',
-        // Other technical
-        'storage_path(',
-        'public_path(',
-        'base_path(',
-        'resource_path(',
-        'app_path(',
-        // Flux/Livewire attributes that take component names
-        ':icon=',
-        'icon="',
-        "icon='",
-        ':name=',
-        ':variant=',
-        'variant="',
-        ':size=',
-        'size="',
-    ];
-
-    /**
      * Attribute names that should be translated.
      */
     private const TRANSLATABLE_ATTRIBUTES = [
@@ -326,63 +256,12 @@ class BladeScanner implements FileScanner
     }
 
     /**
-     * Check if text should be skipped.
+     * Leave out only what is plainly not text. Which strings are worth
+     * translating is decided by LangSyncer when the scan is processed.
      */
     private function shouldSkip(string $text, string $line, int $offset): bool
     {
-        // Too short
-        if (strlen($text) < 3) {
-            return true;
-        }
-
-        // Pure number
-        if (is_numeric($text)) {
-            return true;
-        }
-
-        // Contains only special characters
-        if (preg_match('/^[\s\W]+$/', $text)) {
-            return true;
-        }
-
-        // Check skip patterns
-        foreach (self::SKIP_PATTERNS as $pattern) {
-            if (preg_match($pattern, $text)) {
-                return true;
-            }
-        }
-
-        // Check context for things like class="" or data-
-        $beforeText = substr($line, max(0, $offset - 20), 20);
-        if (preg_match('/(class|id|name|data-\w+|wire:|x-)\s*=\s*["\']$/', $beforeText)) {
-            return true;
-        }
-
-        // Check non-translatable contexts
-        if ($this->isNonTranslatableContext($line, $offset)) {
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * Check if the string is in a non-translatable context.
-     */
-    private function isNonTranslatableContext(string $line, int $offset): bool
-    {
-        // Get text before the string (context)
-        $beforeText = substr($line, max(0, $offset - 50), min($offset, 50));
-
-        foreach (self::NON_TRANSLATABLE_CONTEXTS as $pattern) {
-            // Check if pattern appears right before the string
-            if (str_ends_with(rtrim($beforeText), rtrim($pattern, '(')) ||
-                str_contains($beforeText, $pattern)) {
-                return true;
-            }
-        }
-
-        return false;
+        return mb_strlen(trim($text)) < 2 || ! preg_match('/\p{L}/u', $text);
     }
 
     /**
