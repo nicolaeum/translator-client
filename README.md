@@ -155,6 +155,9 @@ php artisan translator:scan
 ```
 
 Scans `.blade.php` and `.php` files for text that should be translated.
+The scan needs a connection to LangSyncer and a valid API key: LangSyncer
+decides which strings are worth translating and their keys. On a plan
+without the Code Scanner it shows a preview of three results.
 
 ### translator:apply
 
@@ -166,17 +169,26 @@ php artisan translator:apply
 
 ## Scanner Architecture
 
-### Server-Side Intelligence (v1.5+)
+### Server-Side Intelligence (v2)
 
-The scanner uses a **server-side intelligence** architecture. The client extracts raw string candidates from your codebase and sends them to the LangSyncer server, which applies intelligent key generation, skip pattern filtering, and confidence scoring.
-
-**Why this design?** Key generation heuristics (common action labels, UI element patterns, skip rules) are maintained server-side. This ensures all clients benefit from the latest improvements without requiring package updates, and keeps proprietary detection logic secure.
+The client extracts raw string candidates from your codebase and sends
+them to LangSyncer, which decides which ones are worth translating and
+gives each one its key, placeholders and confidence score.
 
 ### How It Works
 
-1. `translator:scan` extracts raw text candidates (string, file path, line number, element type)
-2. Candidates are sent to the server via `POST /api/scanner/process-raw`
-3. The server returns processed keys with confidence scores and filtering results
+1. `translator:scan` extracts raw text candidates: the string, file path,
+   line, element type and a short piece of the surrounding source (about
+   100 characters for Blade, the line for PHP). Whole files are never sent.
+   Strings without letters and, in PHP, single tokens without spaces
+   (identifiers, keys, class names, paths) are left out on your machine.
+2. Candidates are sent to `POST /api/scanner/process-raw` in batches of 250.
+   A batch the server rate limits or fails on is retried.
+3. The server returns the candidates it kept, with their keys, and the
+   ones it skipped. On a plan without the Code Scanner it returns a preview
+   of three.
+4. `translator:scan` stores the results for review in LangSyncer
+   (`analyze-and-store`, or `analyze-ai` with `--ai`).
 
 ### API Endpoint: `POST /api/scanner/process-raw`
 
@@ -201,6 +213,8 @@ The scanner uses a **server-side intelligence** architecture. The client extract
 
 ```json
 {
+  "has_scanner_access": true,
+  "preview_limit": null,
   "processed": [
     {
       "text": "Save Changes",
@@ -224,9 +238,13 @@ The scanner uses a **server-side intelligence** architecture. The client extract
 }
 ```
 
-### Deprecation Notice
+### Upgrading from 1.x
 
-The client-side `KeyGenerator` class is **deprecated** and will be removed in v2.0. Key generation is now handled server-side. If you have code that depends on `KeyGenerator`, migrate to the server endpoint.
+- `translator:scan` no longer works offline: it needs LangSyncer and a
+  valid API key, and fails when it cannot reach them.
+- The `KeyGenerator` class has been removed. Keys come from LangSyncer.
+- The free-plan preview is decided by LangSyncer and applies to every
+  output format (`--format=json`, `--format=csv`, `--output`).
 
 ## Multi-Project Setup
 
