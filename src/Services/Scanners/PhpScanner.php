@@ -247,6 +247,11 @@ class PhpScanner implements FileScanner
             return true;
         }
 
+        // A word that ends a sentence ("Cancelled.") is text, not a key.
+        if (preg_match('/^\p{L}+[.!?]$/u', $text)) {
+            return false;
+        }
+
         return (bool) preg_match('/^[\w\\\\.:\/|#@$,-]+$/u', $text);
     }
 

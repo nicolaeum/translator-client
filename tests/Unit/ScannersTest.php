@@ -108,3 +108,19 @@ test('php: comments are not scanned', function () {
 
     expect(textsFound($result))->toBe(['Your post was published']);
 });
+
+test('php: a one-word sentence is still sent', function () {
+    $result = (new PhpScanner)->scanFile('app/Console/Commands/Cleanup.php', <<<'PHP'
+        <?php
+        class Cleanup
+        {
+            public function handle()
+            {
+                $this->info('Cancelled.');
+                $this->info('Done!');
+            }
+        }
+        PHP);
+
+    expect(textsFound($result))->toBe(['Cancelled.', 'Done!']);
+});
